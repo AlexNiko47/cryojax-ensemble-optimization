@@ -313,6 +313,14 @@ class EnsOptMDConfig(BaseModel, extra="forbid"):
     )
 
     # Miscellaneous
+    # LOCAL PATCH (CryoEngine): restrict which atoms the likelihood optimiser may move.
+    # mdtraj selection string evaluated against the prealigned model's topology, intersected
+    # with atom_selection. None = every selected atom is free (upstream behaviour).
+    mobile_selection: str | None = Field(
+        default=None,
+        description="Atoms the likelihood optimiser may move (mdtraj selection). "
+        "Others contribute density but are held fixed.",
+    )
     rng_seed: int = Field(default=0, description="Random seed.")
 
     @model_validator(mode="after")

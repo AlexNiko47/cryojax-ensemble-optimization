@@ -80,11 +80,16 @@ class EnsembleOptimizationPipeline(AbstractEnsembleOptimizationPipeline, strict=
         logging.info("Projector initialized.")
 
         # extract unit cell vectors from simulation
-        unit_cell_vectors = np.array(
-            self.prior_projector.projectors[0]
-            .simulation.topology.getPeriodicBoxVectors()
-            ._value
+        # LOCAL PATCH (CryoEngine): getPeriodicBoxVectors() returns None for a non-periodic
+        # system (vacuum / CutoffNonPeriodic -- which is this package's own default, and the
+        # case for any PDB without a CRYST1 record). The original unconditional ._value
+        # raised AttributeError. This value is used solely as trajectory-output metadata
+        # (see pdb_snapshot_traj.unitcell_vectors below), never in the physics, so None is
+        # propagated and mdtraj simply records no unit cell.
+        _box = (
+            self.prior_projector.projectors[0].simulation.topology.getPeriodicBoxVectors()
         )
+        unit_cell_vectors = None if _box is None else np.array(_box._value)
 
         ref_positions = (
             np.asarray(self.prealigned_structure.xyz[0]) * 10.0
@@ -128,7 +133,8 @@ class EnsembleOptimizationPipeline(AbstractEnsembleOptimizationPipeline, strict=
             xyz=np.zeros((1, n_atoms, 3), dtype=np.float32),
             topology=self.prealigned_structure.topology,
         )
-        pdb_snapshot_traj.unitcell_vectors = unit_cell_vectors[None, ...]
+        if unit_cell_vectors is not None:
+            pdb_snapshot_traj.unitcell_vectors = unit_cell_vectors[None, ...]
 
         progress_bar = tqdm(range(self.n_steps), desc="Optimization Progress")
         # make the tqdm progress bar show the current neg_log_likelihood at each step
@@ -151,6 +157,13 @@ class EnsembleOptimizationPipeline(AbstractEnsembleOptimizationPipeline, strict=
             walkers.block_until_ready()
             walkers = jax.device_get(walkers)
             logging.info("   Likelihood Optimization done.")
+            # LOCAL PATCH (CryoEngine): save the likelihood (SGD) target before steered MD.
+            for j in range(n_walkers):
+                _write_walker_to_pdb(
+                    pdb_snapshot_traj,
+                    np.asarray(walkers[j], dtype=np.float32) / 10.0,  # Angstrom -> nm
+                    os.path.join(output_directory, f"sgd_walker_{j}_step{i + 1:03d}.pdb"),
+                )
 
             logging.info("   Prior Projection: ")
             walkers, md_states = self.prior_projector(

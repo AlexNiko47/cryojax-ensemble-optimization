@@ -26,6 +26,9 @@ class IterativeEnsembleLikelihoodOptimizer(AbstractEnsembleParameterOptimizer):
     ensemble_likelihood_fn: ImagesToEnsembleLikelihoodFn
     pose_search: HierarchicalSO3GridSearch | None
     weight_optimizer: MultGradWeightOptimizer
+    # LOCAL PATCH (CryoEngine): optional per-atom mask of which atoms may move.
+    # None = all atoms free (upstream behaviour).
+    free_atom_mask: Float[Array, " n_atoms"] | None
 
     def __init__(
         self,
@@ -34,6 +37,7 @@ class IterativeEnsembleLikelihoodOptimizer(AbstractEnsembleParameterOptimizer):
         n_batches_per_step: int,
         ensemble_likelihood_fn: ImagesToEnsembleLikelihoodFn,
         pose_search: HierarchicalSO3GridSearch | None = None,
+        free_atom_mask: Float[Array, " n_atoms"] | None = None,
     ):
         assert step_size > 0, "Step size must be positive."
         assert n_steps > 0, "Number of steps must be positive."
@@ -48,6 +52,7 @@ class IterativeEnsembleLikelihoodOptimizer(AbstractEnsembleParameterOptimizer):
             ensemble_likelihood_fn=ensemble_likelihood_fn,
             pose_search=pose_search,
         )
+        self.free_atom_mask = free_atom_mask
 
     @override
     def __call__(
@@ -57,12 +62,22 @@ class IterativeEnsembleLikelihoodOptimizer(AbstractEnsembleParameterOptimizer):
         dataloader: jdl.DataLoader,
     ) -> tuple[float, Float[Array, "n_walkers n_atoms 3"], Float[Array, " n_walkers"]]:
         loss = 0.0
+        # LOCAL PATCH (CryoEngine): one iterator reused across the whole call. Upstream did
+        # `next(iter(dataloader))` inside the accumulation loop, which rebuilds the iterator
+        # every time and therefore RESAMPLES at random -- accumulating N batches never
+        # guaranteed N distinct batches, so a full pass over the dataset was impossible.
+        # Reusing the iterator walks the dataset; it is re-created when exhausted.
+        _it = iter(dataloader)
         for _ in range(self.n_steps):
             gradients = jnp.zeros_like(walkers)
             weights = jnp.ones_like(weights) / weights.shape[0]
             loss = 0.0
             for _ in range(self.n_batches_per_step):
-                batch = next(iter(dataloader))
+                try:
+                    batch = next(_it)
+                except StopIteration:
+                    _it = iter(dataloader)
+                    batch = next(_it)
                 if self.pose_search is None:
                     poses_per_walker = jax.tree.map(
                         lambda x: jnp.repeat(
@@ -98,13 +113,42 @@ class IterativeEnsembleLikelihoodOptimizer(AbstractEnsembleParameterOptimizer):
             weights /= self.n_batches_per_step
             loss /= self.n_batches_per_step
 
-            norms = jnp.linalg.norm(gradients, axis=(2), keepdims=True)
-            norms = jnp.where(norms < 1e-12, 1.0, norms)
+            # LOCAL PATCH (CryoEngine): freeze atoms outside the mobile selection.
+            # The scaffold (DDB1/DCAF15/DDA1) is identical in every pose and is not the
+            # thing being refined; leaving it free let the optimiser lower the likelihood
+            # by deforming it instead of repositioning RBM39. Zeroing here also means the
+            # per-structure normalisation below spends the whole step_size budget on the
+            # atoms that are allowed to move.
+            if self.free_atom_mask is not None:
+                gradients = gradients * self.free_atom_mask[None, :, None]
 
-            # norms = (
-            #     jnp.linalg.norm(gradients, axis=(1, 2), keepdims=True)
-            #     / gradients.shape[1]
-            # )
+            # LOCAL PATCH (CryoEngine): per-STRUCTURE gradient normalisation.
+            #
+            # Upstream normalised per atom (axis=2), which rescales every atom's gradient to
+            # unit length, so each atom moves exactly `step_size` regardless of whether its
+            # gradient is strong signal or pure noise. That makes coherent rigid-body motion
+            # of a domain impossible -- atoms follow their own local directions independently,
+            # which is deformation by construction. Measured: RBM39 internal deformation of
+            # 3-17 A while its centre barely moved, and step_size=20 destroyed the domain
+            # (16.9 A internal).
+            #
+            # Normalising over (atoms, xyz) instead preserves relative magnitudes between
+            # atoms, so well-determined atoms dominate the update and the domain can move as
+            # a body. This is the variant left commented out upstream.
+            # Normalise by the number of MOBILE atoms, not the total. With a mask, only
+            # `n_mobile` atoms carry gradient; dividing by sqrt(n_total) amplified their step
+            # by sqrt(n_total/n_mobile) -- for RBM39 that is sqrt(10939/717) = 3.9x, giving
+            # ~7.8 A per likelihood step instead of `step_size`. After this fix `step_size`
+            # means: RMS displacement of a mobile atom, in Angstrom, per likelihood step.
+            _n_mobile = (
+                gradients.shape[1]
+                if self.free_atom_mask is None
+                else jnp.maximum(self.free_atom_mask.sum(), 1.0)
+            )
+            norms = (
+                jnp.linalg.norm(gradients, axis=(1, 2), keepdims=True) / _n_mobile**0.5
+            )
+            norms = jnp.where(norms < 1e-12, 1.0, norms)
             gradients /= norms
 
             walkers = walkers - self.step_size * gradients
