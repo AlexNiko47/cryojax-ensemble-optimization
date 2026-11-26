@@ -186,7 +186,15 @@ def _load_voxel_grid(
             tabulation="peng",
             include_b_factors=True,
             selection_string=selection_string,
-            # pdb_options=dict(center=False),
+            # BOX CENTERING: keep the map-frame placement instead of centring each
+            # model on its own centre of mass...
+            pdb_options=dict(center=False),
+        )
+        # ...then move it into the cryojax frame (origin at the box centre), the same
+        # shift for every model, so models stay where they were fitted to the map.
+        box_center = image_config.shape[0] * float(image_config.pixel_size) / 2.0
+        gmm_volume = eqx.tree_at(
+            lambda v: v.positions, gmm_volume, gmm_volume.positions - box_center
         )
         voxel_grid = _gmm_volume_to_voxel_grid(gmm_volume, image_config)
 
