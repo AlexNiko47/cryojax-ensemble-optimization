@@ -328,13 +328,6 @@ def likelihood_iso_gaussian_marg_in_mask(
     first: the Fourier-slice projection of a sharp-edged mask rings, and a negative
     weight would subtract from both the fit and the residual sum.
 
-    The total weight is the effective sample size, which is a convention rather
-    than the result of the marginalisation -- that would be the count of pixels
-    carrying any weight. The count is not used because, with the ringing, deciding
-    which pixels those are needs a threshold, and the likelihood would then depend
-    on an arbitrary constant. For a mask covering ~15% of the box the two differ by
-    about 1.2x.
-
     With no mask every weight is one and this reduces exactly to
     `likelihood_iso_gaussian_marg`.
     """
