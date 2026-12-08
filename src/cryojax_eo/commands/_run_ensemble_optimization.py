@@ -106,7 +106,9 @@ def run_ensemble_optimization_with_md(ensemble_opt_config: EnsOptMDConfig):
     )
 
     ref_structure = mdtraj.load(str(alignment_params["path_to_prealigned_atomic_model"]))
-    ref_structure = ref_structure.center_coordinates(mass_weighted=True)
+    # BOX CENTERING: the reference is not centred on its centre of mass. It is moved
+    # into the cryojax frame by the particle box centre below, once the box is known,
+    # so a model fitted to the map (MRC origin 0) stays where it was fitted.
 
     atom_list = _make_atom_list(
         ensemble_opt_config.atom_selection, ref_structure.topology
@@ -126,6 +128,17 @@ def run_ensemble_optimization_with_md(ensemble_opt_config: EnsOptMDConfig):
             ),
         ),
         path_to_relion_project=data_params["path_to_relion_project"],
+    )
+
+    # BOX CENTERING: map frame (MRC origin 0) -> cryojax frame (origin at the box
+    # centre). Box and pixel size come from the particle stack.
+    _image_config = relion_dataset.parameter_file[0]["image_config"]
+    box_center_nm = _image_config.shape[0] * float(_image_config.pixel_size) / 2.0 / 10.0
+    ref_structure.xyz -= box_center_nm
+    logging.info(
+        f"Prealigned model shifted by the particle box centre: "
+        f"{box_center_nm * 10.0:.3f} A per axis (box {_image_config.shape[0]} px, "
+        f"{float(_image_config.pixel_size):.4f} A/px)."
     )
 
     key = jax.random.PRNGKey(ensemble_opt_config.rng_seed)
@@ -236,9 +249,9 @@ def run_ensemble_optimization_with_md(ensemble_opt_config: EnsOptMDConfig):
             read_pose_search_mask(pose_search_params["path_to_mask"], tmp_image_config)
         )
         # Same frame as the prealigned reference, to which the walkers are aligned
-        mask_frame_model = mdtraj.load(
-            str(pose_search_params["path_to_aligned_model"])
-        ).center_coordinates(mass_weighted=True)
+        # BOX CENTERING: same box-centre shift as the reference, not centre of mass.
+        mask_frame_model = mdtraj.load(str(pose_search_params["path_to_aligned_model"]))
+        mask_frame_model.xyz -= box_center_nm
         if mask_frame_model.n_atoms != ref_structure.n_atoms:
             raise ValueError(
                 f"The model aligned to the pose search mask has "

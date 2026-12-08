@@ -254,3 +254,72 @@ def test_from_likelihoods(base_config, tmp_path, explicit_path):
 def test_from_likelihoods_missing_file(base_config, tmp_path):
     with pytest.raises(FileNotFoundError, match="No pre-computed likelihoods found"):
         run_command(main, tmp_path, base_config, from_likelihoods=True)
+
+
+def _likelihood_matrix(config):
+    """The image x structure log-likelihoods a run wrote, as one array."""
+    path = os.path.join(config["path_to_output_dir"], "log_likelihood_matrix.npz")
+    assert os.path.exists(path), f"{path} was not written"
+    with np.load(path) as z:
+        return np.stack([z[k] for k in sorted(z.files)], axis=1)
+
+
+@pytest.mark.parametrize("metric", ["iso_gaussian_marg", "iso_gaussian_marg_in_mask"])
+def test_likelihood_metric(base_config, tmp_path, metric):
+    config = deep_update(base_config, {"likelihood_metric": metric})
+    run_command(main, tmp_path, config, from_likelihoods=None)
+    assert_weights_written(config, n_models=3)
+
+
+def test_likelihood_metrics_agree_without_a_mask(base_config, tmp_path):
+    """Without a mask every weight is one, so the two metrics coincide.
+
+    This is what makes `iso_gaussian_marg_in_mask` safe to add: it cannot change
+    any result that was computed without a mask.
+    """
+    matrices = {}
+    for metric in ("iso_gaussian_marg", "iso_gaussian_marg_in_mask"):
+        config = deep_update(
+            base_config,
+            {
+                "likelihood_metric": metric,
+                "path_to_output_dir": str(tmp_path / f"unmasked_{metric}"),
+            },
+        )
+        run_command(main, tmp_path, config, from_likelihoods=None)
+        matrices[metric] = _likelihood_matrix(config)
+
+    np.testing.assert_allclose(
+        matrices["iso_gaussian_marg"],
+        matrices["iso_gaussian_marg_in_mask"],
+        rtol=1e-5,
+        atol=0.0,
+    )
+
+
+def test_likelihood_metrics_differ_with_a_mask(
+    base_config, tmp_path, sample_path_mrc_file
+):
+    """With a mask they must differ.
+
+    `iso_gaussian_marg` counts every pixel in the box as an observation and sums
+    the residual over the box. `iso_gaussian_marg_in_mask` weights the fit and the
+    residual by the projected mask and uses the total weight as the number of
+    observations, so pixels outside the mask do not count.
+    """
+    matrices = {}
+    for metric in ("iso_gaussian_marg", "iso_gaussian_marg_in_mask"):
+        config = deep_update(
+            base_config,
+            {
+                "likelihood_metric": metric,
+                "path_to_output_dir": str(tmp_path / f"masked_{metric}"),
+                "data_params": {"path_to_volumetric_mask": sample_path_mrc_file},
+            },
+        )
+        run_command(main, tmp_path, config, from_likelihoods=None)
+        matrices[metric] = _likelihood_matrix(config)
+
+    assert not np.allclose(
+        matrices["iso_gaussian_marg"], matrices["iso_gaussian_marg_in_mask"]
+    )

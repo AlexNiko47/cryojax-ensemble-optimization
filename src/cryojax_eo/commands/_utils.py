@@ -68,3 +68,29 @@ def read_pose_search_mask(
             f"particle images need a mask of shape {(box_size,) * 3}."
         )
     return mask
+
+
+def make_likelihood_fn(name: str):
+    """Look up a likelihood function by the name used in `likelihood_metric`.
+
+    The mapping is built inside the function rather than at module scope so that
+    importing this module never depends on `cryojax_eo` being fully initialised.
+
+    **Arguments:**
+    - `name`:
+        One of the values accepted by `ReweightingConfig.likelihood_metric`.
+
+    **Returns:**
+        The matching loss function. Every entry takes the same arguments, so they
+        are interchangeable at the call site.
+    """
+    metrics = {
+        "iso_gaussian_marg": cxeo.likelihood_iso_gaussian_marg,
+        "iso_gaussian_marg_in_mask": cxeo.likelihood_iso_gaussian_marg_in_mask,
+    }
+    try:
+        return metrics[name]
+    except KeyError:
+        raise KeyError(
+            f"Unknown likelihood_metric {name!r}. Available: {sorted(metrics)}"
+        ) from None

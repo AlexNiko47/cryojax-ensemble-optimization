@@ -27,7 +27,7 @@ import cryojax_eo as cxeo
 from cryojax_eo.internal import ReweightingConfig
 from cryojax_eo.simulator import DilatedMask
 
-from ._utils import make_pose_search, read_pose_search_mask
+from ._utils import make_likelihood_fn, make_pose_search, read_pose_search_mask
 
 
 RELION_DATASET_IN_AXES = dict(
@@ -84,21 +84,30 @@ def _gmm_volume_to_voxel_grid(
     return render_fn(gmm_volume)
 
 
-@eqx.filter_jit
-@eqx.filter_vmap(in_axes=(None, RELION_DATASET_IN_AXES, None, None))
-def _compute_likelihoods_fn(volume, relion_stack, dilated_mask, image_sign):
-    # return cxeo.likelihood_iso_gaussian_marg(
-    return cxeo.likelihood_iso_gaussian_marg(
-        volume=volume,
-        image=relion_stack["images"],
-        image_config=relion_stack["parameters"]["image_config"],
-        pose=relion_stack["parameters"]["pose"],
-        transfer_theory=relion_stack["parameters"]["transfer_theory"],
-        integrator=cxs.AutoVolumeProjection(),
-        dilated_mask=dilated_mask,
-        image_sign=image_sign,
-        per_particle_args=None,
-    )
+def _make_compute_likelihoods_fn(likelihood_fn):
+    """Build the batched, jitted likelihood for one choice of metric.
+
+    `likelihood_fn` is closed over rather than passed as an argument so that it
+    stays static under `eqx.filter_jit`. Build it once, outside the loop over
+    structural files.
+    """
+
+    @eqx.filter_jit
+    @eqx.filter_vmap(in_axes=(None, RELION_DATASET_IN_AXES, None, None))
+    def _compute_likelihoods_fn(volume, relion_stack, dilated_mask, image_sign):
+        return likelihood_fn(
+            volume=volume,
+            image=relion_stack["images"],
+            image_config=relion_stack["parameters"]["image_config"],
+            pose=relion_stack["parameters"]["pose"],
+            transfer_theory=relion_stack["parameters"]["transfer_theory"],
+            integrator=cxs.AutoVolumeProjection(),
+            dilated_mask=dilated_mask,
+            image_sign=image_sign,
+            per_particle_args=None,
+        )
+
+    return _compute_likelihoods_fn
 
 
 @eqx.filter_vmap(in_axes=(None, 0, None, eqx.if_array(0), None, None))
@@ -186,7 +195,15 @@ def _load_voxel_grid(
             tabulation="peng",
             include_b_factors=True,
             selection_string=selection_string,
-            # pdb_options=dict(center=False),
+            # BOX CENTERING: keep the map-frame placement instead of centring each
+            # model on its own centre of mass...
+            pdb_options=dict(center=False),
+        )
+        # ...then move it into the cryojax frame (origin at the box centre), the same
+        # shift for every model, so models stay where they were fitted to the map.
+        box_center = image_config.shape[0] * float(image_config.pixel_size) / 2.0
+        gmm_volume = eqx.tree_at(
+            lambda v: v.positions, gmm_volume, gmm_volume.positions - box_center
         )
         voxel_grid = _gmm_volume_to_voxel_grid(gmm_volume, image_config)
 
@@ -260,7 +277,12 @@ def compute_likelihoods_for_structural_file(
     max_volume_repr_resolution: float | None,
     pose_search: cxeo.HierarchicalSO3GridSearch | None,
     path_to_outputdir: str,
+    compute_likelihoods_fn=None,
 ) -> Float[Array, " n_images"]:
+    if compute_likelihoods_fn is None:
+        compute_likelihoods_fn = _make_compute_likelihoods_fn(
+            cxeo.likelihood_iso_gaussian_marg
+        )
     image_sign = -1.0 if data_sign == "dark-on-light" else 1.0
     image_config = relion_dataset.parameter_file[0]["image_config"]
     voxel_grid = _load_voxel_grid(
@@ -306,7 +328,7 @@ def compute_likelihoods_for_structural_file(
             batch["particle_stack"]["parameters"]["pose"] = _convert_quat_to_euler(poses)
             new_parameter_file.append(batch["particle_stack"]["parameters"])
 
-        batch_likelihoods = _compute_likelihoods_fn(
+        batch_likelihoods = compute_likelihoods_fn(
             voxel_volume,
             batch["particle_stack"],
             dilated_mask,
@@ -396,6 +418,12 @@ def run_ensemble_reweighting_from_scratch(
         ),
     )
 
+    # Built once: the metric is closed over, so it stays static under jit.
+    logging.info(f"Likelihood metric: {config['likelihood_metric']}")
+    compute_likelihoods_fn = _make_compute_likelihoods_fn(
+        make_likelihood_fn(config["likelihood_metric"])
+    )
+
     # Running the optimization
 
     likelihood_matrix = np.zeros(
@@ -418,6 +446,7 @@ def run_ensemble_reweighting_from_scratch(
             max_volume_repr_resolution=config["max_volume_repr_resolution"],
             pose_search=pose_search,
             path_to_outputdir=config["path_to_output_dir"],
+            compute_likelihoods_fn=compute_likelihoods_fn,
         )
         # make the key in the dictionary the filename without the path and extension
         dict_key = Path(file).stem

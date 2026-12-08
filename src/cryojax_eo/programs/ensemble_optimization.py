@@ -151,6 +151,13 @@ class EnsembleOptimizationPipeline(eqx.Module):
             walkers.block_until_ready()
             walkers = jax.device_get(walkers)
             logging.info("   Likelihood Optimization done.")
+            # SGD INTERMEDIATES: save the likelihood (SGD) target before steered MD.
+            for j in range(n_walkers):
+                _write_walker_to_pdb(
+                    pdb_snapshot_traj,
+                    np.asarray(walkers[j], dtype=np.float32) / 10.0,  # Angstrom -> nm
+                    os.path.join(output_directory, f"sgd_walker_{j}_step{i + 1:03d}.pdb"),
+                )
 
             logging.info("   Prior Projection: ")
             walkers, md_states = self.prior_projector(
