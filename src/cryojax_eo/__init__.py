@@ -16,6 +16,7 @@ from ._image_to_ensemble_utils import (
     compute_optimal_scale_and_offset as compute_optimal_scale_and_offset,
     likelihood_gaussian_white_noise as likelihood_gaussian_white_noise,
     likelihood_iso_gaussian_marg as likelihood_iso_gaussian_marg,
+    likelihood_iso_gaussian_marg_in_mask as likelihood_iso_gaussian_marg_in_mask,
     optimize_weights as optimize_weights,
 )
 from ._pose_search import (

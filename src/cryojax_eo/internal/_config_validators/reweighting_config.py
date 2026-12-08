@@ -136,6 +136,18 @@ class ReweightingConfig(BaseModel, extra="forbid"):
         "to the built-in default. "
         "This is a dictionary formatted by the `PoseSearchConfig` class.",
     )
+    likelihood_metric: Literal[
+        "iso_gaussian_marg", "iso_gaussian_marg_in_mask"
+    ] = Field(
+        default="iso_gaussian_marg",
+        description="Which marginalised-variance Gaussian likelihood to use. "
+        "'iso_gaussian_marg' multiplies the projected mask into both images and "
+        "then takes the fit, the residual and the number of observations over the "
+        "whole box. 'iso_gaussian_marg_in_mask' instead uses the projected mask as "
+        "a weight on the fit and the residual, with the total weight as the number "
+        "of observations, so pixels outside the mask do not count. The two are "
+        "identical when no mask is given.",
+    )
 
     # @model_validator(mode="after")
     # def validate_config(self):
@@ -179,6 +191,17 @@ class ReweightingConfig(BaseModel, extra="forbid"):
                 "The pose search uses a mask. The structural files are assumed to be "
                 "aligned to the mask; check the plots in the diagnostics/ folder of "
                 "the output directory.",
+                stacklevel=2,
+            )
+
+        if (
+            self.likelihood_metric == "iso_gaussian_marg_in_mask"
+            and self.data_params["path_to_volumetric_mask"] is None
+        ):
+            warnings.warn(
+                "likelihood_metric='iso_gaussian_marg_in_mask' has no effect without "
+                "data_params.path_to_volumetric_mask: with no mask it is identical "
+                "to 'iso_gaussian_marg'.",
                 stacklevel=2,
             )
         return self

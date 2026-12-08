@@ -6,6 +6,7 @@ from ._loss_functions import (
     compute_optimal_scale_and_offset as compute_optimal_scale_and_offset,
     likelihood_gaussian_white_noise as likelihood_gaussian_white_noise,
     likelihood_iso_gaussian_marg as likelihood_iso_gaussian_marg,
+    likelihood_iso_gaussian_marg_in_mask as likelihood_iso_gaussian_marg_in_mask,
 )
 from ._walker_optimizers import (
     IterativeEnsembleLikelihoodOptimizer as IterativeEnsembleLikelihoodOptimizer,

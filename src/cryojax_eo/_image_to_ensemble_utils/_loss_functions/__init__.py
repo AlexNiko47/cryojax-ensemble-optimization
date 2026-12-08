@@ -11,4 +11,5 @@ from .single_likelihood import (
     MargGaussianWhiteLogLikelihoodFn as MargGaussianWhiteLogLikelihoodFn,
     likelihood_gaussian_white_noise as likelihood_gaussian_white_noise,
     likelihood_iso_gaussian_marg as likelihood_iso_gaussian_marg,
+    likelihood_iso_gaussian_marg_in_mask as likelihood_iso_gaussian_marg_in_mask,
 )
