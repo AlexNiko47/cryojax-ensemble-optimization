@@ -25,6 +25,7 @@ from tqdm import tqdm
 
 import cryojax_eo as cxeo
 from cryojax_eo.internal import ReweightingConfig
+from cryojax_eo.io import load_partial_likelihoods, save_partial_likelihoods
 from cryojax_eo.simulator import DilatedMask
 
 from ._utils import make_likelihood_fn, make_pose_search, read_pose_search_mask
@@ -53,6 +54,28 @@ def add_args(parser):
             "log_likelihood_matrix.npz. If PATH is omitted, looks for the file in "
             "the output directory specified by the config. "
             "Useful for tuning max_iter or tol without recomputing likelihoods."
+        ),
+    )
+    parser.add_argument(
+        "--structure-index",
+        type=int,
+        default=None,
+        metavar="K",
+        help=(
+            "Compute the likelihoods of structure K only (0-based index into "
+            "path_to_structural_files) "
+            "and write them to a partial_*.npz instead of optimizing the weights. "
+            "Intended for job arrays, one structure per task; combine the partials "
+            "afterwards with --combine-partials."
+        ),
+    )
+    parser.add_argument(
+        "--combine-partials",
+        action="store_true",
+        help=(
+            "Merge the partial_*.npz files written by --structure-index runs into a "
+            "log_likelihood_matrix.npz and optimize the weights from it. Computes "
+            "no likelihoods of its own."
         ),
     )
     return parser
@@ -345,10 +368,69 @@ def compute_likelihoods_for_structural_file(
     return jnp.concatenate(likelihoods)
 
 
+def _optimize_and_save_weights(
+    likelihoods_dict: dict,
+    config: dict,
+) -> Float[Array, " n_models"]:
+    """Optimize the mixture weights from a likelihood matrix and write them out.
+
+    Shared by every entry point so that the weights, the logging and the
+    `optimized_weights.yaml` are identical however the likelihoods were obtained.
+    """
+    likelihood_matrix = np.column_stack(list(likelihoods_dict.values()))
+    weights = cxeo.optimize_weights(
+        log_likelihood_matrix=jnp.array(likelihood_matrix),
+        max_iter=config["max_iter"],
+        tol=config["tol"],
+    )
+
+    weight_dict = {}
+    logging.info("Final weights:")
+    for key, w in zip(likelihoods_dict.keys(), weights):
+        weight_dict[key] = float(w)
+        logging.info(f"  {key}: {w:.4f}")
+        print(f"  {key}: {w:.4f}")
+
+    # save the weights as a yaml file
+    with open(
+        os.path.join(config["path_to_output_dir"], "optimized_weights.yaml"), "w"
+    ) as f:
+        yaml.dump(weight_dict, f)
+
+    return weights
+
+
 def run_ensemble_reweighting_from_scratch(
     ensemble_opt_config: ReweightingConfig,
-) -> Float[Array, " n_models"]:
+    structure_index: int | None = None,
+) -> Float[Array, " n_models"] | None:
+    """Compute the likelihoods of the ensemble and optimize the mixture weights.
+
+    **Arguments:**
+
+    - `ensemble_opt_config`: The validated reweighting configuration.
+    - `structure_index`: If given, only the structure at this index of
+                         `path_to_structural_files` is evaluated and its
+                         likelihoods are written to a partial file, for use in a
+                         job array. The weights are not optimized; combine the
+                         partials with `run_ensemble_reweighting_from_partials`.
+
+    **Returns:**
+
+    The optimized weights, or `None` when `structure_index` is given.
+    """
     config = dict(ensemble_opt_config.model_dump())
+
+    structural_files = config["path_to_structural_files"]
+    if structure_index is None:
+        structure_indices = list(range(len(structural_files)))
+    else:
+        if not 0 <= structure_index < len(structural_files):
+            raise IndexError(
+                f"structure_index {structure_index} is out of range for the "
+                f"{len(structural_files)} structural files in the config."
+            )
+        structure_indices = [structure_index]
 
     logging.debug("Loading experimental data...")
     # Load experimental data: images, mask, and consensus volume
@@ -400,7 +482,7 @@ def run_ensemble_reweighting_from_scratch(
         )
         # Before the likelihoods, so a misaligned mask can be caught right away
         write_mask_diagnostics(
-            config["path_to_structural_files"],
+            [structural_files[i] for i in structure_indices],
             image_config,
             config["atom_selection"],
             config["max_volume_repr_resolution"],
@@ -426,15 +508,10 @@ def run_ensemble_reweighting_from_scratch(
 
     # Running the optimization
 
-    likelihood_matrix = np.zeros(
-        (len(relion_dataset), len(config["path_to_structural_files"]))
-    )
-    progress_bar = tqdm(
-        range(len(config["path_to_structural_files"])), desc="Computing likelihoods"
-    )
+    progress_bar = tqdm(structure_indices, desc="Computing likelihoods")
     likelihoods_dict = {}
     for i in progress_bar:
-        file = config["path_to_structural_files"][i]
+        file = structural_files[i]
         logging.info(f"Computing likelihoods for {file}...")
         likelihoods = compute_likelihoods_for_structural_file(
             path_to_structure=file,
@@ -450,34 +527,25 @@ def run_ensemble_reweighting_from_scratch(
         )
         # make the key in the dictionary the filename without the path and extension
         dict_key = Path(file).stem
-        likelihoods_dict[dict_key] = likelihoods
-        likelihood_matrix[:, i] = np.asarray(likelihoods)
+        likelihoods_dict[dict_key] = np.asarray(likelihoods)
 
-    weights = cxeo.optimize_weights(
-        log_likelihood_matrix=jnp.array(likelihood_matrix),
-        max_iter=config["max_iter"],
-        tol=config["tol"],
-    )
-    weight_dict = {}
-
-    logging.info("Final weights:")
-    for key, w in zip(likelihoods_dict.keys(), weights):
-        weight_dict[key] = float(w)
-        logging.info(f"  {key}: {w:.4f}")
-        print(f"  {key}: {w:.4f}")
-
-    # save the weights as a yaml file
-    with open(
-        os.path.join(config["path_to_output_dir"], "optimized_weights.yaml"), "w"
-    ) as f:
-        yaml.dump(weight_dict, f)
+    if structure_index is not None:
+        stem = Path(structural_files[structure_index]).stem
+        path_to_partial = save_partial_likelihoods(
+            config["path_to_output_dir"],
+            structure_index,
+            stem,
+            likelihoods_dict[stem],
+        )
+        logging.info(f"Saved the partial likelihoods to {path_to_partial}.")
+        return None
 
     np.savez(
         os.path.join(config["path_to_output_dir"], "log_likelihood_matrix.npz"),
         **likelihoods_dict,
     )
 
-    return weights
+    return _optimize_and_save_weights(likelihoods_dict, config)
 
 
 def run_ensemble_reweighting_from_likelihoods(
@@ -501,38 +569,58 @@ def run_ensemble_reweighting_from_likelihoods(
 
     keys = [Path(f).stem for f in config["path_to_structural_files"]]
     try:
-        likelihood_matrix = np.column_stack([data[k] for k in keys])
+        likelihoods_dict = {key: data[key] for key in keys}
     except KeyError as e:
         raise KeyError(
             f"Key {e} not found in {path_to_npz}. "
             "Ensure path_to_structural_files matches the original run."
         ) from e
 
-    weights = cxeo.optimize_weights(
-        log_likelihood_matrix=jnp.array(likelihood_matrix),
-        max_iter=config["max_iter"],
-        tol=config["tol"],
+    return _optimize_and_save_weights(likelihoods_dict, config)
+
+
+def run_ensemble_reweighting_from_partials(
+    ensemble_opt_config: ReweightingConfig,
+) -> Float[Array, " n_models"]:
+    """Merge the partial files of a job array and optimize the mixture weights.
+
+    Each partial is written by a `--structure-index` run. They are merged into a
+    `log_likelihood_matrix.npz` in the order of `path_to_structural_files`, so
+    the weights can afterwards be re-optimized with `--from-likelihoods` without
+    recomputing anything.
+    """
+    config = dict(ensemble_opt_config.model_dump())
+
+    logging.info("Merging the partial likelihoods...")
+    likelihoods_dict, _ = load_partial_likelihoods(
+        config["path_to_output_dir"], config["path_to_structural_files"]
     )
+    path_to_npz = os.path.join(
+        config["path_to_output_dir"], "log_likelihood_matrix.npz"
+    )
+    np.savez(path_to_npz, **likelihoods_dict)
+    logging.info(f"Merged likelihoods written to {path_to_npz}.")
 
-    weight_dict = {}
-    logging.info("Final weights:")
-    for key, w in zip(keys, weights):
-        weight_dict[key] = float(w)
-        logging.info(f"  {key}: {w:.4f}")
-        print(f"  {key}: {w:.4f}")
-
-    with open(
-        os.path.join(config["path_to_output_dir"], "optimized_weights.yaml"), "w"
-    ) as f:
-        yaml.dump(weight_dict, f)
-
-    return weights
+    return _optimize_and_save_weights(likelihoods_dict, config)
 
 
 def main(args):
     with open(args.config) as f:
         config_dict = yaml.safe_load(f)
         config = ReweightingConfig(**config_dict)
+
+    n_modes = sum(
+        [
+            args.from_likelihoods is not None,
+            args.structure_index is not None,
+            args.combine_partials,
+        ]
+    )
+    if n_modes > 1:
+        raise ValueError(
+            "--from-likelihoods, --structure-index and --combine-partials are "
+            "mutually exclusive."
+        )
 
     warnexists(config.path_to_output_dir)
     mkbasedir(config.path_to_output_dir)
@@ -541,6 +629,9 @@ def main(args):
     logger.handlers.clear()
 
     logger_fname = datetime.datetime.now().strftime("%Y-%m-%d")
+    if args.structure_index is not None:
+        # One file per task: the jobs of an array all log at the same time.
+        logger_fname += f"_structure{args.structure_index:04d}"
     logger_fname = os.path.join(config.path_to_output_dir, logger_fname + ".log")
 
     fhandler = logging.FileHandler(filename=logger_fname, mode="a")
@@ -549,20 +640,35 @@ def main(args):
     logger.addHandler(fhandler)
     logger.setLevel(logging.INFO)
 
-    config_fname = os.path.basename(args.config)
-    with open(os.path.join(config.path_to_output_dir, config_fname), "w") as f:
-        yaml.dump(config_dict, f, default_flow_style=False)
+    if args.structure_index is None:
+        # Skipped for the tasks of an array, which would otherwise race each
+        # other writing the same file. The --combine-partials run writes it.
+        config_fname = os.path.basename(args.config)
+        with open(os.path.join(config.path_to_output_dir, config_fname), "w") as f:
+            yaml.dump(config_dict, f, default_flow_style=False)
 
-    logging.info(
-        f"A copy of the used config file has been written "
-        f"to {os.path.join(config.path_to_output_dir, config_fname)}"
-    )
+        logging.info(
+            f"A copy of the used config file has been written "
+            f"to {os.path.join(config.path_to_output_dir, config_fname)}"
+        )
 
-    if args.from_likelihoods is not None:
+    if args.combine_partials:
+        logging.info("Combining the partial likelihoods...")
+        run_ensemble_reweighting_from_partials(config)
+        logging.info("Weight optimization complete.")
+    elif args.from_likelihoods is not None:
         path = None if args.from_likelihoods is True else args.from_likelihoods
         logging.info("Re-computing weights from pre-computed likelihoods...")
         run_ensemble_reweighting_from_likelihoods(config, path_to_npz=path)
         logging.info("Weight optimization complete.")
+    elif args.structure_index is not None:
+        logging.info(
+            f"Computing the likelihoods of structure {args.structure_index} only..."
+        )
+        run_ensemble_reweighting_from_scratch(
+            config, structure_index=args.structure_index
+        )
+        logging.info("Partial likelihood computation complete.")
     else:
         logging.info("Running ensemble reweighting from scratch...")
         run_ensemble_reweighting_from_scratch(config)

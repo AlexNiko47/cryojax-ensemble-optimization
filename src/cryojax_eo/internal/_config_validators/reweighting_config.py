@@ -209,7 +209,16 @@ class ReweightingConfig(BaseModel, extra="forbid"):
     @field_validator("path_to_structural_files")
     @classmethod
     def validate_path_to_structural_files(cls, v):
-        return _validate_files_with_type(v, file_types=[".pdb", ".cif", ".mrc"])
+        v = _validate_files_with_type(v, file_types=[".pdb", ".cif", ".mrc"])
+        stems = [Path(file).stem for file in v]
+        duplicates = sorted({stem for stem in stems if stems.count(stem) > 1})
+        if len(duplicates) > 0:
+            raise ValueError(
+                "The structural files must have distinct filenames: their "
+                "likelihoods are stored under the filename without its path or "
+                f"extension, so {duplicates} would overwrite each other."
+            )
+        return v
 
     @field_validator("data_params")
     @classmethod

@@ -19,6 +19,20 @@ run_ensemble_reweighting --config config_reweighting.yaml --from-likelihoods
 run_ensemble_reweighting --config config_reweighting.yaml --from-likelihoods /path/to/log_likelihood_matrix.npz
 ```
 
+The log-likelihood of each structural file is computed independently of the others, so the structures can be split over separate jobs and merged afterwards:
+
+```bash
+# one job per structural file, with K between 0 and the number of structures minus one
+run_ensemble_reweighting --config config_reweighting.yaml --structure-index K
+
+# once every job has finished, merge the partial results and optimize the weights
+run_ensemble_reweighting --config config_reweighting.yaml --combine-partials
+```
+
+A `--structure-index` job writes `partial_<index>_<stem>.npz` to the output directory and stops without optimizing weights. `--combine-partials` reads every partial file in that directory, writes the full `log_likelihood_matrix.npz` and optimizes the weights, giving the same result as a single run over all structures. It fails if a structure listed in the config has no partial file, so an incomplete set is never silently reweighted. On a cluster this is a job array over `--structure-index`, followed by a `--combine-partials` job that depends on it.
+
+`--from-likelihoods`, `--structure-index` and `--combine-partials` are mutually exclusive.
+
 This pipeline is more flexible than ensemble optimization: input PDBs do not need to share the same topology, and volumetric files in `.mrc` format are also supported. The main requirement is that all structures are already aligned. Alignment can be done manually in ChimeraX for PDB files, or using the volume alignment tools in CryoSPARC.
 
 During the pipeline, PDB and CIF files are converted to volumes using `cryojax`. Because these volumes are high-resolution, we provide an option to apply a low-pass filter to all input structures. This is recommended when mixing `.pdb`/`.cif` and `.mrc` files.
@@ -99,6 +113,7 @@ Unlike ensemble optimization, reweighting does not align the structures to the m
 
 - `optimized_weights.yaml`: final weight for each structural file, keyed by filename stem (e.g. `model_0` for `model_0.pdb`).
 - `log_likelihood_matrix.npz`: log-likelihood computed for each image–structure pair, keyed by filename stem. Can be reloaded with `--from-likelihoods` to re-optimize weights without rerunning the full pipeline.
+- `partial_<index>_<stem>.npz` (only with `--structure-index`): the log-likelihood of a single structural file, written instead of `log_likelihood_matrix.npz` and `optimized_weights.yaml`.
 - `<stem>_starfile.star` (only with `estimates_poses: true`): the estimated poses for each structural file.
 - `diagnostics/<stem>_mask_overlap.png` (only with `uses_mask: true`): projections of each structural file with the outline of the pose search mask, to check that they are aligned.
 - A `log` file.

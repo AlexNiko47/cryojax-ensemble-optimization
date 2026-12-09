@@ -4,16 +4,34 @@ This command needs no OpenMM: it only evaluates likelihoods and optimizes
 weights, so it stays importable without the optional MD dependency.
 """
 
+import argparse
 import os
+import shutil
 from pathlib import Path
 
 import numpy as np
 import pytest
 import yaml
 
-from cryojax_eo.commands._run_ensemble_reweighting import main
+from cryojax_eo.commands._run_ensemble_reweighting import add_args, main
+from cryojax_eo.io import partial_likelihoods_filename
 
 from .conftest import REMOVE, deep_update, run_command
+
+
+def run_reweighting(tmp_path, config, *, name="config.yaml", **namespace):
+    """Invoke the command, defaulting any flag not given to its CLI default.
+
+    Taking the defaults from `add_args` rather than spelling them out keeps the
+    tests working when a new flag is added, and exercises the same namespace the
+    command line builds.
+    """
+    defaults = vars(
+        add_args(argparse.ArgumentParser()).parse_args(["--config", "placeholder"])
+    )
+    defaults.pop("config")
+    defaults.update(namespace)
+    return run_command(main, tmp_path, config, name=name, **defaults)
 
 
 @pytest.fixture
@@ -68,7 +86,7 @@ def test_all_options(
             "max_volume_repr_resolution": 8.0,
         },
     )
-    run_command(main, tmp_path, config, from_likelihoods=None)
+    run_reweighting(tmp_path, config)
     assert_weights_written(config, n_models=3)
 
     matrix_path = os.path.join(config["path_to_output_dir"], "log_likelihood_matrix.npz")
@@ -97,7 +115,7 @@ def test_minimal_options(base_config, tmp_path):
             "estimates_poses": REMOVE,
         },
     )
-    run_command(main, tmp_path, config, from_likelihoods=None)
+    run_reweighting(tmp_path, config)
     assert_weights_written(config, n_models=3)
 
 
@@ -106,7 +124,7 @@ def test_structural_files_from_mrc(base_config, tmp_path, sample_path_mrc_file):
     config = deep_update(
         base_config, {"path_to_structural_files": [sample_path_mrc_file]}
     )
-    run_command(main, tmp_path, config, from_likelihoods=None)
+    run_reweighting(tmp_path, config)
     assert_weights_written(config, n_models=1)
 
 
@@ -117,20 +135,20 @@ def test_structural_files_mixed_formats(
         base_config,
         {"path_to_structural_files": [distinct_pdb_copies[0], sample_path_mrc_file]},
     )
-    run_command(main, tmp_path, config, from_likelihoods=None)
+    run_reweighting(tmp_path, config)
     assert_weights_written(config, n_models=2)
 
 
 @pytest.mark.parametrize("data_sign", ["dark-on-light", "light-on-dark"])
 def test_data_sign(base_config, tmp_path, data_sign):
     config = deep_update(base_config, {"data_params": {"data_sign": data_sign}})
-    run_command(main, tmp_path, config, from_likelihoods=None)
+    run_reweighting(tmp_path, config)
     assert_weights_written(config, n_models=3)
 
 
 def test_loads_envelope(base_config, tmp_path):
     config = deep_update(base_config, {"data_params": {"loads_envelope": True}})
-    run_command(main, tmp_path, config, from_likelihoods=None)
+    run_reweighting(tmp_path, config)
     assert_weights_written(config, n_models=3)
 
 
@@ -138,26 +156,26 @@ def test_volumetric_mask(base_config, tmp_path, sample_path_mrc_file):
     config = deep_update(
         base_config, {"data_params": {"path_to_volumetric_mask": sample_path_mrc_file}}
     )
-    run_command(main, tmp_path, config, from_likelihoods=None)
+    run_reweighting(tmp_path, config)
     assert_weights_written(config, n_models=3)
 
 
 def test_max_volume_repr_resolution(base_config, tmp_path):
     """A resolution cutoff low-pass filters the volume before scoring."""
     config = deep_update(base_config, {"max_volume_repr_resolution": 8.0})
-    run_command(main, tmp_path, config, from_likelihoods=None)
+    run_reweighting(tmp_path, config)
     assert_weights_written(config, n_models=3)
 
 
 def test_n_images_in_parallel(base_config, tmp_path):
     config = deep_update(base_config, {"n_images_in_parallel": 2})
-    run_command(main, tmp_path, config, from_likelihoods=None)
+    run_reweighting(tmp_path, config)
     assert_weights_written(config, n_models=3)
 
 
 def test_loads_b_factors(base_config, tmp_path):
     config = deep_update(base_config, {"loads_b_factors": True})
-    run_command(main, tmp_path, config, from_likelihoods=None)
+    run_reweighting(tmp_path, config)
     assert_weights_written(config, n_models=3)
 
 
@@ -179,7 +197,7 @@ def test_estimates_poses(
             },
         },
     )
-    run_command(main, tmp_path, config, from_likelihoods=None)
+    run_reweighting(tmp_path, config)
     assert_weights_written(config, n_models=1)
 
     stem = Path(distinct_pdb_copies[0]).stem
@@ -209,7 +227,7 @@ def test_estimates_poses_with_mask(
         },
     )
     with pytest.warns(UserWarning, match="assumed to be aligned to the mask"):
-        run_command(main, tmp_path, config, from_likelihoods=None)
+        run_reweighting(tmp_path, config)
     assert_weights_written(config, n_models=1)
 
     stem = Path(distinct_pdb_copies[0]).stem
@@ -225,21 +243,20 @@ def test_estimates_poses_with_mask_requires_a_mask(base_config, tmp_path):
         {"estimates_poses": True, "pose_search_params": {"uses_mask": True}},
     )
     with pytest.raises(ValueError, match="no mask was given"):
-        run_command(main, tmp_path, config, from_likelihoods=None)
+        run_reweighting(tmp_path, config)
 
 
 @pytest.mark.parametrize("explicit_path", [False, True])
 def test_from_likelihoods(base_config, tmp_path, explicit_path):
     """`--from-likelihoods` re-optimizes without recomputing the likelihoods."""
-    run_command(main, tmp_path, base_config, from_likelihoods=None)
+    run_reweighting(tmp_path, base_config)
     first = assert_weights_written(base_config, n_models=3)
 
     matrix_path = os.path.join(
         base_config["path_to_output_dir"], "log_likelihood_matrix.npz"
     )
     from_likelihoods = matrix_path if explicit_path else True
-    run_command(
-        main,
+    run_reweighting(
         tmp_path,
         base_config,
         name="config_rerun.yaml",
@@ -253,7 +270,7 @@ def test_from_likelihoods(base_config, tmp_path, explicit_path):
 
 def test_from_likelihoods_missing_file(base_config, tmp_path):
     with pytest.raises(FileNotFoundError, match="No pre-computed likelihoods found"):
-        run_command(main, tmp_path, base_config, from_likelihoods=True)
+        run_reweighting(tmp_path, base_config, from_likelihoods=True)
 
 
 def _likelihood_matrix(config):
@@ -267,7 +284,7 @@ def _likelihood_matrix(config):
 @pytest.mark.parametrize("metric", ["iso_gaussian_marg", "iso_gaussian_marg_in_mask"])
 def test_likelihood_metric(base_config, tmp_path, metric):
     config = deep_update(base_config, {"likelihood_metric": metric})
-    run_command(main, tmp_path, config, from_likelihoods=None)
+    run_reweighting(tmp_path, config)
     assert_weights_written(config, n_models=3)
 
 
@@ -286,7 +303,7 @@ def test_likelihood_metrics_agree_without_a_mask(base_config, tmp_path):
                 "path_to_output_dir": str(tmp_path / f"unmasked_{metric}"),
             },
         )
-        run_command(main, tmp_path, config, from_likelihoods=None)
+        run_reweighting(tmp_path, config)
         matrices[metric] = _likelihood_matrix(config)
 
     np.testing.assert_allclose(
@@ -317,9 +334,95 @@ def test_likelihood_metrics_differ_with_a_mask(
                 "data_params": {"path_to_volumetric_mask": sample_path_mrc_file},
             },
         )
-        run_command(main, tmp_path, config, from_likelihoods=None)
+        run_reweighting(tmp_path, config)
         matrices[metric] = _likelihood_matrix(config)
 
     assert not np.allclose(
         matrices["iso_gaussian_marg"], matrices["iso_gaussian_marg_in_mask"]
     )
+
+
+def test_structure_index_writes_a_partial(base_config, tmp_path, distinct_pdb_copies):
+    """`--structure-index` evaluates one structure and optimizes no weights."""
+    config = deep_update(
+        base_config, {"path_to_output_dir": str(tmp_path / "partial_only")}
+    )
+    run_reweighting(tmp_path, config, structure_index=1)
+
+    out_dir = config["path_to_output_dir"]
+    stem = Path(distinct_pdb_copies[1]).stem
+    partial = os.path.join(out_dir, partial_likelihoods_filename(1, stem))
+    assert os.path.exists(partial), f"{partial} was not written"
+    with np.load(partial) as z:
+        assert z.files == [stem]
+
+    assert not os.path.exists(os.path.join(out_dir, "optimized_weights.yaml"))
+    assert not os.path.exists(os.path.join(out_dir, "log_likelihood_matrix.npz"))
+
+
+def test_combine_partials_matches_a_single_run(
+    base_config, tmp_path, distinct_pdb_copies
+):
+    """A job array followed by `--combine-partials` reproduces one whole run."""
+    whole = deep_update(base_config, {"path_to_output_dir": str(tmp_path / "whole")})
+    run_reweighting(tmp_path, whole, name="config_whole.yaml")
+    expected = assert_weights_written(whole, n_models=3)
+
+    split = deep_update(base_config, {"path_to_output_dir": str(tmp_path / "split")})
+    for index in range(len(distinct_pdb_copies)):
+        run_reweighting(
+            tmp_path, split, name=f"config_{index}.yaml", structure_index=index
+        )
+    run_reweighting(tmp_path, split, name="config_combine.yaml", combine_partials=True)
+
+    assert assert_weights_written(split, n_models=3) == pytest.approx(expected)
+    np.testing.assert_allclose(
+        _likelihood_matrix(split), _likelihood_matrix(whole), rtol=1e-6, atol=0.0
+    )
+
+
+def test_combine_partials_without_partials(base_config, tmp_path):
+    config = deep_update(base_config, {"path_to_output_dir": str(tmp_path / "empty")})
+    with pytest.raises(FileNotFoundError, match="No partial_"):
+        run_reweighting(tmp_path, config, combine_partials=True)
+
+
+def test_combine_partials_with_a_missing_structure(base_config, tmp_path):
+    """Combining before every task has finished names the structures still missing."""
+    config = deep_update(
+        base_config, {"path_to_output_dir": str(tmp_path / "incomplete")}
+    )
+    run_reweighting(tmp_path, config, structure_index=0)
+    with pytest.raises(KeyError, match="No partial likelihoods found"):
+        run_reweighting(
+            tmp_path, config, name="config_combine.yaml", combine_partials=True
+        )
+
+
+def test_structure_index_out_of_range(base_config, tmp_path):
+    with pytest.raises(IndexError, match="out of range"):
+        run_reweighting(tmp_path, base_config, structure_index=3)
+
+
+def test_modes_are_mutually_exclusive(base_config, tmp_path):
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        run_reweighting(
+            tmp_path, base_config, structure_index=0, combine_partials=True
+        )
+
+
+def test_duplicate_structure_stems_are_rejected(
+    base_config, tmp_path, distinct_pdb_copies
+):
+    """Likelihoods are keyed by filename stem, so duplicates would collide."""
+    duplicate_dir = tmp_path / "duplicate"
+    duplicate_dir.mkdir()
+    duplicate = duplicate_dir / Path(distinct_pdb_copies[0]).name
+    shutil.copyfile(distinct_pdb_copies[0], duplicate)
+
+    config = deep_update(
+        base_config,
+        {"path_to_structural_files": [distinct_pdb_copies[0], str(duplicate)]},
+    )
+    with pytest.raises(ValueError, match="must have distinct filenames"):
+        run_reweighting(tmp_path, config)
