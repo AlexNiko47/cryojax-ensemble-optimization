@@ -81,21 +81,6 @@ def add_args(parser):
     return parser
 
 
-def mkbasedir(out):
-    if not os.path.exists(out):
-        try:
-            os.makedirs(out)
-        except (FileExistsError, PermissionError):
-            raise ValueError("Output path does not exist and cannot be created.")
-    return
-
-
-def warnexists(out):
-    if os.path.exists(out):
-        Warning(f"Warning: {out} already exists. Overwriting.")
-    return
-
-
 @eqx.filter_jit
 def _gmm_volume_to_voxel_grid(
     gmm_volume: cxs.GaussianMixtureVolume, image_config: cxs.BasicImageConfig
@@ -622,8 +607,9 @@ def main(args):
             "mutually exclusive."
         )
 
-    warnexists(config.path_to_output_dir)
-    mkbasedir(config.path_to_output_dir)
+    # exist_ok, because the tasks of a --structure-index job array share an
+    # output directory and create it at the same time.
+    os.makedirs(config.path_to_output_dir, exist_ok=True)
 
     logger = logging.getLogger()
     logger.handlers.clear()
